@@ -206,14 +206,7 @@ impl Rule {
                 is_assert,
                 test: compile(attribute(child, "test")?)?,
                 id: child.attribute("id").map(str::to_string),
-                message: child
-                    .descendants()
-                    .filter(|descendant| descendant.is_text())
-                    .filter_map(Node::text)
-                    .collect::<String>()
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" "),
+                message: message(child),
             });
         }
         Ok(Self {
@@ -221,6 +214,30 @@ impl Rule {
             assertions,
         })
     }
+}
+
+/// The text of `node`'s descendants as one, written once: every run of
+/// whitespace, within a text or across two, one space, and none at either
+/// end.
+fn message(node: Node<'_>) -> String {
+    let mut message = String::new();
+    let mut spaced = false;
+    let texts = node
+        .descendants()
+        .filter(|descendant| descendant.is_text())
+        .filter_map(Node::text);
+    for character in texts.flat_map(str::chars) {
+        if character.is_whitespace() {
+            spaced = !message.is_empty();
+        } else {
+            if spaced {
+                message.push(' ');
+                spaced = false;
+            }
+            message.push(character);
+        }
+    }
+    message
 }
 
 fn is_schematron(node: Node<'_>) -> bool {
