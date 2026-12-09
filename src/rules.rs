@@ -19,6 +19,7 @@
 //! `report`; its `message` is the assertion's own text; its `path` is where the
 //! rule fired, `XPath`-style.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use codec::xml::tree::{Document as Tree, Node};
@@ -29,11 +30,13 @@ const ISO: &str = "http://purl.oclc.org/dsdl/schematron";
 const OLD: &str = "http://www.ascc.net/xml/schematron";
 
 /// One bound Schematron.
+#[derive(Debug)]
 pub struct Rules {
     title: Option<String>,
     patterns: Vec<Pattern>,
 }
 
+#[derive(Debug)]
 struct Pattern {
     rules: Vec<Rule>,
 }
@@ -41,11 +44,13 @@ struct Pattern {
 /// Each expression is compiled as the document is bound, so a bad one
 /// refuses the document there; the `xpath` technology builds it once per
 /// thread that checks, and every later check on that thread reuses it.
+#[derive(Debug)]
 struct Rule {
     selector: Expression,
     assertions: Vec<Assertion>,
 }
 
+#[derive(Debug)]
 struct Assertion {
     /// `true` for `assert` (fires when the test is false), `false` for
     /// `report` (fires when the test is true).
@@ -57,12 +62,12 @@ struct Assertion {
 
 /// A rule's `context` is a match pattern, judged against every node in the
 /// document, not a path walked from the root: `item` means every item anywhere.
-/// An absolute pattern is left as written.
-fn selector(context: &str) -> String {
+/// An absolute pattern is left as written, and borrowed.
+fn selector(context: &str) -> Cow<'_, str> {
     if context.starts_with('/') {
-        context.to_string()
+        Cow::Borrowed(context)
     } else {
-        format!("//{context}")
+        Cow::Owned(format!("//{context}"))
     }
 }
 
@@ -118,7 +123,10 @@ impl Rules {
             // A node is judged by the first rule of the pattern that selects
             // it. A node hashes and compares by its address in the document,
             // so the interior mutability the lint sees never moves a key.
-            #[allow(clippy::mutable_key_type)]
+            #[expect(
+                clippy::mutable_key_type,
+                reason = "a node hashes and compares by its address in the document"
+            )]
             let mut judged: HashSet<Selected<'_>> = HashSet::new();
             for rule in &pattern.rules {
                 let selector = rule.selector.ready().map_err(evaluation)?;
@@ -185,7 +193,7 @@ impl Pattern {
 
 impl Rule {
     fn read(node: Node<'_>, compile: &Compile<'_>) -> Result<Self, ContractError> {
-        let selector = compile(&selector(&attribute(node, "context")?))?;
+        let selector = compile(&selector(attribute(node, "context")?))?;
         let mut assertions = Vec::new();
         for child in node.elements() {
             let is_assert = match child.local() {
@@ -196,7 +204,7 @@ impl Rule {
             };
             assertions.push(Assertion {
                 is_assert,
-                test: compile(&attribute(child, "test")?)?,
+                test: compile(attribute(child, "test")?)?,
                 id: child.attribute("id").map(str::to_string),
                 message: child
                     .descendants()
@@ -219,9 +227,8 @@ fn is_schematron(node: Node<'_>) -> bool {
     matches!(node.namespace(), Some(ISO | OLD))
 }
 
-fn attribute(node: Node<'_>, name: &str) -> Result<String, ContractError> {
+fn attribute<'d>(node: Node<'d>, name: &str) -> Result<&'d str, ContractError> {
     node.attribute(name)
-        .map(str::to_string)
         .ok_or_else(|| refuse(format!("{} without {name}", node.local())))
 }
 
@@ -246,7 +253,7 @@ mod tests {
   <let name="x" value="1"/>
   <pattern><rule context="/"><assert test="true()">ok</assert></rule></pattern>
 </schema>"#;
-        let error = Rules::parse(text).err().expect("refused");
+        let error = Rules::parse(text).expect_err("let should be refused");
         assert!(error.message.contains("let"), "{}", error.message);
     }
 
@@ -255,7 +262,7 @@ mod tests {
         let text = r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron">
   <pattern><rule context="/"><assert test="count(">bad</assert></rule></pattern>
 </schema>"#;
-        let error = Rules::parse(text).err().expect("refused");
+        let error = Rules::parse(text).expect_err("a test that does not compile should refuse");
         assert!(error.message.contains("XPath"), "{}", error.message);
     }
 
@@ -264,7 +271,7 @@ mod tests {
         let text = r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron">
   <pattern><rule context="inv:Invoice"><assert test="true()">ok</assert></rule></pattern>
 </schema>"#;
-        let error = Rules::parse(text).err().expect("refused");
+        let error = Rules::parse(text).expect_err("a prefix no ns binds should refuse");
         assert!(error.message.contains("prefix inv"), "{}", error.message);
     }
 
@@ -276,9 +283,12 @@ mod tests {
     <rule context="item"><assert test="false()">second</assert></rule>
   </pattern>
 </schema>"#;
-        let rules = Rules::parse(text).expect("parses");
-        let document = Document::parse("<r><item kind='a'/><item/></r>").expect("xml");
-        let issues = rules.check(&document).expect("checks");
+        let rules = Rules::parse(text).expect("the rules should parse");
+        let document = Document::parse("<r><item kind='a'/><item/></r>")
+            .expect("the document should be well-formed");
+        let issues = rules
+            .check(&document)
+            .expect("the rules should evaluate over the document");
         let fired: Vec<(&str, &str)> = issues
             .iter()
             .map(|i| (i.message.as_str(), i.path.as_deref().unwrap_or("")))
@@ -291,17 +301,23 @@ mod tests {
         let text = r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron">
   <pattern><rule context="item"><assert test="@id">an id</assert></rule></pattern>
 </schema>"#;
-        let rules = Rules::parse(text).expect("parses");
+        let rules = Rules::parse(text).expect("the rules should parse");
         let items = "<item id='1'/>".repeat(200);
-        let document = Document::parse(&format!("<r>{items}</r>")).expect("xml");
+        let document = Document::parse(&format!("<r>{items}</r>"))
+            .expect("the document should be well-formed");
         for _ in 0..100 {
             assert_eq!(
-                rules.check(&document).expect("checks"),
+                rules
+                    .check(&document)
+                    .expect("the rules should evaluate over the document"),
                 [] as [ValidationIssue; 0]
             );
         }
-        let missing = Document::parse("<r><item/><item id='2'/></r>").expect("xml");
-        let fired = rules.check(&missing).expect("checks");
+        let missing = Document::parse("<r><item/><item id='2'/></r>")
+            .expect("the document should be well-formed");
+        let fired = rules
+            .check(&missing)
+            .expect("the rules should evaluate over the document");
         assert_eq!(fired.len(), 1);
         assert_eq!(fired[0].path.as_deref(), Some("/r/item[1]"));
     }

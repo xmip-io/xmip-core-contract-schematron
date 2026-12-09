@@ -38,6 +38,7 @@ use xpath::Document;
 
 /// The Schematron contract, bare or bound to rules.
 #[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct Schematron {
     descriptor: ContractDescriptor,
     rules: Option<Rules>,
@@ -49,7 +50,7 @@ impl Schematron {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            descriptor: descriptor("schematron"),
+            descriptor: descriptor("schematron".to_string()),
             rules: None,
         }
     }
@@ -61,9 +62,9 @@ impl Schematron {
     /// Schematron namespace, and every `XPath` in it must compile.
     pub fn with_rules(text: &str) -> Result<Self, ContractError> {
         let rules = Rules::parse(text)?;
-        let name = rules.title().unwrap_or("bound").to_string();
+        let name = rules.title().unwrap_or("bound");
         Ok(Self {
-            descriptor: descriptor(&format!("schematron:{name}")),
+            descriptor: descriptor(format!("schematron:{name}")),
             rules: Some(rules),
         })
     }
@@ -83,9 +84,9 @@ impl Default for Schematron {
 }
 
 #[cfg(feature = "default")]
-fn descriptor(id: &str) -> ContractDescriptor {
+fn descriptor(id: String) -> ContractDescriptor {
     ContractDescriptor {
-        id: ContractId(id.to_string()),
+        id: ContractId(id),
         version: "1".to_string(),
         representation: "application/xml".to_string(),
     }
@@ -98,53 +99,42 @@ impl Contract for Schematron {
     }
 
     fn identify(&self, stream: &Stream) -> Result<bool, ContractError> {
-        let essence = stream
-            .media_type()
-            .and_then(|m| m.split(';').next())
-            .map_or("", str::trim);
-        if essence.eq_ignore_ascii_case("application/xml")
-            || essence.eq_ignore_ascii_case("text/xml")
-            || essence.ends_with("+xml")
-        {
+        if stream.media_type().is_some_and(contract::media::is_xml) {
             return Ok(true);
         }
-        let first = stream
-            .load()?
-            .iter()
-            .copied()
-            .find(|byte| !byte.is_ascii_whitespace());
-        Ok(first == Some(b'<'))
+        Ok(stream.load()?.trim_ascii_start().starts_with(b"<"))
     }
 
     fn validate(&self, stream: &Stream) -> Result<ValidationResult, ContractError> {
         let text = match contract::text(stream)? {
             Ok(text) => text,
-            Err(error) => return Ok(malformed(&format!("not UTF-8 text: {error}"))),
+            Err(error) => return Ok(malformed(format!("not UTF-8 text: {error}"))),
         };
         // Bare, well-formedness is the estate's one reader's to say; bound,
         // the document is read once into what the rules' XPath evaluates.
         let Some(rules) = &self.rules else {
             return Ok(match codec::xml::tree::Document::parse(text) {
                 Ok(_) => ValidationResult::of(Vec::new()),
-                Err(refused) => malformed(&format!("not well-formed XML: {refused}")),
+                Err(refused) => malformed(format!("not well-formed XML: {refused}")),
             });
         };
         let document = match Document::parse(text) {
             Ok(document) => document,
-            Err(error) => return Ok(malformed(&error.message)),
+            Err(error) => return Ok(malformed(error.message)),
         };
         Ok(ValidationResult::of(rules.check(&document)?))
     }
 }
 
 #[cfg(feature = "default")]
-fn malformed(message: &str) -> ValidationResult {
+fn malformed(message: String) -> ValidationResult {
     ValidationResult::of(vec![ValidationIssue::malformed(message)])
 }
 
 /// Loads the contract a Location names: an empty reference is the bare
 /// contract, anything else is the path of a Schematron file.
 #[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct SchematronFactory;
 
 #[cfg(feature = "default")]
@@ -195,29 +185,35 @@ mod tests {
         let bare = Schematron::new();
         assert!(
             bare.validate(&stream("<a><b/></a>"))
-                .expect("validates")
+                .expect("a Stream in memory should be judged")
                 .valid
         );
-        let broken = bare.validate(&stream("<a><b></a>")).expect("validates");
+        let broken = bare
+            .validate(&stream("<a><b></a>"))
+            .expect("a Stream in memory should be judged");
         assert_eq!(broken.issues[0].code, "malformed");
     }
 
     #[test]
     fn bound_contract_holds_a_conforming_invoice() {
-        let bound = Schematron::with_rules(INVOICE).expect("rules");
+        let bound = Schematron::with_rules(INVOICE).expect("the invoice rules should bind");
         assert_eq!(bound.descriptor().id.0, "schematron:Invoice rules");
         let text = r#"<Invoice xmlns="urn:example:invoice"><Line><Amount>10</Amount></Line>
           <Line><Amount>5</Amount></Line><Total>15</Total></Invoice>"#;
-        let held = bound.validate(&stream(text)).expect("validates");
+        let held = bound
+            .validate(&stream(text))
+            .expect("a Stream in memory should be judged");
         assert!(held.valid, "issues: {:?}", held.issues);
     }
 
     #[test]
     fn bound_contract_reports_each_failed_assertion_with_its_words() {
-        let bound = Schematron::with_rules(INVOICE).expect("rules");
+        let bound = Schematron::with_rules(INVOICE).expect("the invoice rules should bind");
         let text = r#"<Invoice xmlns="urn:example:invoice"><Line><Amount>-1</Amount></Line>
           <Total>9</Total><Note>This note is definitely longer than twenty</Note></Invoice>"#;
-        let held = bound.validate(&stream(text)).expect("validates");
+        let held = bound
+            .validate(&stream(text))
+            .expect("a Stream in memory should be judged");
         assert!(!held.valid);
         let seen: Vec<(&str, &str, Option<&str>)> = held
             .issues
@@ -250,20 +246,21 @@ mod tests {
     fn the_factory_loads_bare_and_bound() {
         let factory = SchematronFactory;
         assert_eq!(factory.technology(), "schematron");
-        assert_eq!(
-            factory.load("").expect("bare").descriptor().id.0,
-            "schematron"
-        );
+        let bare = factory
+            .load("")
+            .expect("an empty reference should load the bare contract");
+        assert_eq!(bare.descriptor().id.0, "schematron");
         let dir = file::temporary::Folder::new("schematron");
         let file = dir.join("invoice.sch");
-        std::fs::write(&file, INVOICE).expect("write rules");
+        std::fs::write(&file, INVOICE).expect("the rules should be written to the test's folder");
         let bound = factory
-            .load(file.to_str().expect("utf-8 path"))
-            .expect("bound");
+            .load(file.to_str().expect("the test's folder should be UTF-8"))
+            .expect("the rules file should bind");
         assert_eq!(bound.descriptor().id.0, "schematron:Invoice rules");
+        let missing = dir.join("missing.sch");
         assert!(
             factory
-                .load(dir.join("missing.sch").to_str().expect("path"))
+                .load(missing.to_str().expect("the test's folder should be UTF-8"))
                 .is_err()
         );
     }
@@ -280,7 +277,7 @@ mod tests {
                 &[given("reference", "/no/such/invoice.sch")],
             )
             .err()
-            .expect("an unread file is refused");
+            .expect("a file that cannot be read should be refused");
         assert!(
             unread.message.contains("/no/such/invoice.sch"),
             "{}",
@@ -289,7 +286,7 @@ mod tests {
         let refused = SchematronFactory
             .open(Applies::Send, &[given("unheard_of", "x")])
             .err()
-            .expect("an unknown setting is refused");
+            .expect("an unknown setting should be refused");
         assert!(
             refused.message.contains("unheard_of"),
             "{}",
