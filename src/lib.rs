@@ -115,7 +115,11 @@ impl Contract for Schematron {
         let Some(rules) = &self.rules else {
             return Ok(match codec::xml::tree::Document::parse(text) {
                 Ok(_) => ValidationResult::of(Vec::new()),
-                Err(refused) => malformed(format!("not well-formed XML: {refused}")),
+                Err(refused) => ValidationResult::of(vec![ValidationIssue::at(
+                    "malformed",
+                    format!("not well-formed XML: {refused}"),
+                    format!("byte {}", refused.at),
+                )]),
             });
         };
         let document = match Document::parse(text) {
