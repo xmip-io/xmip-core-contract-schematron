@@ -24,7 +24,7 @@ use std::collections::HashSet;
 
 use codec::xml::tree::{Document as Tree, Node};
 use contract::{ContractError, ValidationIssue};
-use xpath::{Document, Expression, Namespaces, Selected};
+use xpath::{Document, Expression, Locations, Namespaces, Selected};
 
 const ISO: &str = "http://purl.oclc.org/dsdl/schematron";
 const OLD: &str = "http://www.ascc.net/xml/schematron";
@@ -119,6 +119,7 @@ impl Rules {
     /// An `XPath` that compiled but cannot be evaluated over this document.
     pub fn check(&self, document: &Document) -> Result<Vec<ValidationIssue>, ContractError> {
         let mut issues = Vec::new();
+        let mut locations = Locations::default();
         for pattern in &self.patterns {
             // A node is judged by the first rule of the pattern that selects
             // it. A node hashes and compares by its address in the document,
@@ -142,7 +143,7 @@ impl Rules {
                     }
                     for (assertion, test) in rule.assertions.iter().zip(&tests) {
                         if test.holds(node).map_err(evaluation)? != assertion.is_assert {
-                            issues.push(assertion.issue(node));
+                            issues.push(assertion.issue(locations.of(node)));
                         }
                     }
                 }
@@ -153,9 +154,9 @@ impl Rules {
 }
 
 impl Assertion {
-    /// The issue this assertion raises where it fired: coded by its `id`,
-    /// else by what it is.
-    fn issue(&self, node: Selected<'_>) -> ValidationIssue {
+    /// The issue this assertion raises where it fired, at `location`: coded
+    /// by its `id`, else by what it is.
+    fn issue(&self, location: String) -> ValidationIssue {
         let code = match &self.id {
             Some(id) => id.clone().into(),
             None if self.is_assert => "assert".into(),
@@ -164,7 +165,7 @@ impl Assertion {
         ValidationIssue {
             code,
             message: self.message.clone(),
-            path: Some(node.location()),
+            path: Some(location),
         }
     }
 }
