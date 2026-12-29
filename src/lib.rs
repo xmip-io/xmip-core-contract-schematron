@@ -11,7 +11,7 @@
 //! above structure: Peppol BIS and UBL e-invoicing, ISO 20022 payments, HL7 CDA.
 //! A rule is an `XPath` context and a set of assertions, and a failed assertion
 //! carries the human sentence its author wrote — which is what an operator sees.
-//! [`rules`] documents the subset of ISO Schematron read.
+//! [`rules`] reads ISO Schematron whole.
 //!
 //! **Built with its `declaration` feature alone** the crate is
 //! [`declaration`].
@@ -19,6 +19,8 @@
 #[cfg(feature = "declaration")]
 pub mod declaration;
 
+#[cfg(feature = "default")]
+mod place;
 #[cfg(feature = "default")]
 pub mod rules;
 
@@ -33,8 +35,6 @@ use rules::Rules;
 use stream::Stream;
 #[cfg(feature = "default")]
 use xcore::settings::Settings;
-#[cfg(feature = "default")]
-use xpath::Document;
 
 /// The Schematron contract, bare or bound to rules.
 #[cfg(feature = "default")]
@@ -55,18 +55,22 @@ impl Schematron {
         }
     }
 
-    /// Well-formedness and the rules in the Schematron document `text`.
+    /// Well-formedness and the rules in the Schematron document `text`,
+    /// which stands alone: it reads no other.
     ///
     /// # Errors
     /// The document must be well-formed, rooted at `schema` in an ISO
     /// Schematron namespace, and every `XPath` in it must compile.
     pub fn with_rules(text: &str) -> Result<Self, ContractError> {
-        let rules = Rules::parse(text)?;
+        Rules::parse(text, None).map(Self::bound)
+    }
+
+    fn bound(rules: Rules) -> Self {
         let name = rules.title().unwrap_or("bound");
-        Ok(Self {
+        Self {
             descriptor: descriptor(format!("schematron:{name}")),
             rules: Some(rules),
-        })
+        }
     }
 
     /// Whether rules are bound.
@@ -110,23 +114,19 @@ impl Contract for Schematron {
             Ok(text) => text,
             Err(error) => return Ok(malformed(format!("not UTF-8 text: {error}"))),
         };
-        // Bare, well-formedness is the estate's one reader's to say; bound,
-        // the document is read once into what the rules' XPath evaluates.
-        let Some(rules) = &self.rules else {
-            return Ok(match codec::xml::tree::Document::parse(text) {
-                Ok(_) => ValidationResult::of(Vec::new()),
-                Err(refused) => ValidationResult::of(vec![ValidationIssue::at(
-                    "malformed",
-                    format!("not well-formed XML: {refused}"),
-                    format!("byte {}", refused.at),
-                )]),
-            });
+        let judged = match &self.rules {
+            Some(rules) => rules.check(text)?,
+            None => codec::xml::well_formed(text.as_bytes())
+                .map_err(contract::unread)?
+                .map(|()| Vec::new()),
         };
-        let document = match Document::parse(text) {
-            Ok(document) => document,
-            Err(error) => return Ok(malformed(error.message)),
-        };
-        Ok(ValidationResult::of(rules.check(&document)?))
+        Ok(ValidationResult::of(judged.unwrap_or_else(|refused| {
+            vec![ValidationIssue::at(
+                "malformed",
+                format!("not well-formed XML: {refused}"),
+                format!("byte {}", refused.at),
+            )]
+        })))
     }
 }
 
@@ -155,10 +155,12 @@ impl ContractFactory for SchematronFactory {
         if reference.trim().is_empty() {
             return Ok(Box::new(Schematron::new()));
         }
-        let text = std::fs::read_to_string(reference).map_err(|error| ContractError {
+        let place = std::path::Path::new(reference);
+        let text = codec::xml::file(place).map_err(|error| ContractError {
             message: format!("cannot read rules {reference}: {error}"),
         })?;
-        Ok(Box::new(Schematron::with_rules(&text)?))
+        let rules = Rules::parse(&text, Some(place))?;
+        Ok(Box::new(Schematron::bound(rules)))
     }
 }
 

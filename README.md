@@ -11,16 +11,16 @@ reported with the words its author wrote and the XPath of where it fired.
 Schematron is how the XML business world states rules over and above structure:
 Peppol's Business Interoperability Specifications and the Universal Business
 Language (UBL) in e-invoicing, ISO 20022 payments, Health Level Seven's
-Clinical Document Architecture. `src/rules.rs`
-lists the ISO Schematron subset read; a document outside it is refused when
-bound, by name. The Schematron document is read by the estate's one XML
-reader (`xmip-core-library-codec`), and so is a document the bare contract
-holds to well-formedness. XPath is 1.0, the estate's one XPath, the `xpath`
-path technology (`xmip-core-path-xpath`): every expression compiles when the
-document is bound, so a bad one, or one using a prefix no `ns` binds, refuses
-it there, and is built once more on each thread on its first check, because a
-compiled XPath cannot move between threads; every later check on that thread
-reuses it.
+Clinical Document Architecture. ISO Schematron is read whole, `phase`,
+`let`, `include`, `extends`, abstract patterns and `value-of` among it, by the
+estate's XML engine (ADR-0042, amendment 2026-12-29), once the estate's one XML
+reader (`xmip-core-library-codec`) has held the document well-formed. The
+document's `queryBinding` says what its expressions are: `xslt`, or none, for
+XPath 1.0, `xslt2` for 2.0 and `xslt3` for 3.1. Every expression compiles when
+the document is bound, so a bad one, or one using a prefix no `ns` binds,
+refuses it there. What the document includes, and what its rules read with
+`document()`, comes from its own folder and below, never from elsewhere and
+never over a network (ADR-0045).
 
 ## The declaration
 

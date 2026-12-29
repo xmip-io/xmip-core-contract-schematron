@@ -1,348 +1,243 @@
-//! The ISO Schematron subset this contract binds, and how a document is held
-//! to it.
+//! ISO Schematron (ISO/IEC 19757-3), compiled once when it is bound, and a
+//! document held to it: the language whole, `phase`, `let`, `include`,
+//! `extends`, abstract patterns and `value-of` among it, by the estate's
+//! XML engine.
 //!
-//! Read: `title`, `ns` (prefix and uri, made available to every `XPath`),
-//! `pattern` holding `rule` elements, each with a `context` `XPath` and any
-//! number of `assert` and `report` children carrying a `test` `XPath`, an
-//! optional `id` and the human text. Within one pattern a node is judged by the
-//! first rule whose context selects it, as ISO 19757-3 says. Both the ISO
-//! namespace and the older `ascc.net` one are accepted.
-//!
-//! Refused when bound, by name: `phase`, `let`, `include`, `extends`, abstract
-//! patterns and `value-of`. `XPath` is 1.0, evaluated by the `xpath` path
-//! technology (`xmip-core-path-xpath`), the estate's one `XPath`; a `test`
+//! The schema's `queryBinding` says what its expressions are: `xslt`, or
+//! none, for `XPath` 1.0, `xslt2` and `xslt3` for 2.0 and 3.1. An expression
 //! that does not compile, or uses a prefix no `ns` binds, refuses the whole
-//! document, so an operator learns at configuration time. The Schematron
-//! document is read by the estate's one XML reader (`codec::xml`).
+//! schema when it is bound.
+//!
+//! What a schema includes, and what its rules read with `document()`, comes
+//! from the schema's own folder and below; nothing else is read, and nothing
+//! over a network (ADR-0045).
 //!
 //! An issue's `code` is the assertion's `id` when it has one, else `assert` or
-//! `report`; its `message` is the assertion's own text; its `path` is where the
-//! rule fired, `XPath`-style.
+//! `report`; its `message` is the assertion's own text, what it computes put
+//! in; its `path` is where the rule fired, `XPath`-style.
 
-use std::borrow::Cow;
-use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Arc;
 
-use codec::xml::tree::{Document as Tree, Node};
+use codec::xml::model;
+use codec::xml::tree::Refused;
 use contract::{ContractError, ValidationIssue};
-use xpath::{Document, Expression, Locations, Namespaces, Selected};
+use xml_engine::schematron::{Finding, FindingKind, Schema, Validation};
+use xml_engine::{EvaluationLimits, Resources};
 
-const ISO: &str = "http://purl.oclc.org/dsdl/schematron";
-const OLD: &str = "http://www.ascc.net/xml/schematron";
+use crate::place::Places;
 
-/// One bound Schematron.
+/// One bound Schematron, compiled.
 #[derive(Debug)]
 pub struct Rules {
-    title: Option<String>,
-    patterns: Vec<Pattern>,
-}
-
-#[derive(Debug)]
-struct Pattern {
-    rules: Vec<Rule>,
-}
-
-/// Each expression is compiled as the document is bound, so a bad one
-/// refuses the document there; the `xpath` technology builds it once per
-/// thread that checks, and every later check on that thread reuses it.
-#[derive(Debug)]
-struct Rule {
-    selector: Expression,
-    assertions: Vec<Assertion>,
-}
-
-#[derive(Debug)]
-struct Assertion {
-    /// `true` for `assert` (fires when the test is false), `false` for
-    /// `report` (fires when the test is true).
-    is_assert: bool,
-    test: Expression,
-    id: Option<String>,
-    message: String,
-}
-
-/// A rule's `context` is a match pattern, judged against every node in the
-/// document, not a path walked from the root: `item` means every item anywhere.
-/// An absolute pattern is left as written, and borrowed.
-fn selector(context: &str) -> Cow<'_, str> {
-    if context.starts_with('/') {
-        Cow::Borrowed(context)
-    } else {
-        Cow::Owned(format!("//{context}"))
-    }
+    compiled: Schema,
+    /// What the rules may read beside the document.
+    beside: Arc<Resources>,
 }
 
 impl Rules {
-    /// Read a Schematron document.
+    /// The Schematron document `text`, read from the file `place` where it
+    /// has one: without, it reads no other.
     ///
     /// # Errors
-    /// Not well-formed, not a Schematron, outside the subset, or an `XPath`
-    /// that does not compile.
-    pub fn parse(text: &str) -> Result<Self, ContractError> {
-        let document = Tree::parse(text).map_err(refuse)?;
-        let root = document.root_element();
-        if root.local() != "schema" || !is_schematron(root) {
-            return Err(refuse("the document root is not a Schematron schema"));
-        }
-        let mut namespaces = Namespaces::new();
-        for node in root.elements().filter(|node| node.local() == "ns") {
-            namespaces = namespaces.bind(attribute(node, "prefix")?, attribute(node, "uri")?);
-        }
-        let compile = |text: &str| Expression::compile(text, &namespaces).map_err(refuse);
-        let mut rules = Self {
-            title: None,
-            patterns: Vec::new(),
-        };
-        for node in root.elements() {
-            match node.local() {
-                "title" => rules.title = node.text().map(|t| t.trim().to_string()),
-                "pattern" => {
-                    if node.has_attribute("abstract") || node.has_attribute("is-a") {
-                        return Err(refuse("abstract patterns are not supported"));
-                    }
-                    rules.patterns.push(Pattern::read(node, &compile)?);
-                }
-                "ns" | "p" => {}
-                other => return Err(refuse(format!("{other} is not supported"))),
+    /// Not well-formed, no Schematron, or one whose expressions do not
+    /// compile.
+    pub fn parse(text: &str, place: Option<&Path>) -> Result<Self, ContractError> {
+        let mut beside = Resources::new();
+        if let Some(place) = place {
+            let place = std::path::absolute(place).map_err(refused)?;
+            if let Some(folder) = place.parent() {
+                beside.allow_files_below(folder).map_err(refused)?;
             }
         }
-        Ok(rules)
+        let beside = Arc::new(beside);
+        let document = model::own(text, place).map_err(refused)?;
+        let compiled = Schema::builder()
+            .resources(Arc::clone(&beside))
+            .compile(&document.root())
+            .map_err(refused)?;
+        Ok(Self { compiled, beside })
     }
 
     #[must_use]
     pub fn title(&self) -> Option<&str> {
-        self.title.as_deref()
+        self.compiled.title()
     }
 
-    /// Every assertion that fires over `document`.
+    /// Every assertion that fires over the document `text`; the inner error
+    /// where the text is not a document.
     ///
     /// # Errors
-    /// An `XPath` that compiled but cannot be evaluated over this document.
-    pub fn check(&self, document: &Document) -> Result<Vec<ValidationIssue>, ContractError> {
-        let mut issues = Vec::new();
-        let mut locations = Locations::default();
-        for pattern in &self.patterns {
-            // A node is judged by the first rule of the pattern that selects
-            // it. A node hashes and compares by its address in the document,
-            // so the interior mutability the lint sees never moves a key.
-            #[expect(
-                clippy::mutable_key_type,
-                reason = "a node hashes and compares by its address in the document"
-            )]
-            let mut judged: HashSet<Selected<'_>> = HashSet::new();
-            for rule in &pattern.rules {
-                let selector = rule.selector.ready().map_err(evaluation)?;
-                let tests = rule
-                    .assertions
-                    .iter()
-                    .map(|assertion| assertion.test.ready())
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(evaluation)?;
-                for node in selector.select(document).map_err(evaluation)? {
-                    if !judged.insert(node) {
-                        continue;
-                    }
-                    for (assertion, test) in rule.assertions.iter().zip(&tests) {
-                        if test.holds(node).map_err(evaluation)? != assertion.is_assert {
-                            issues.push(assertion.issue(locations.of(node)));
-                        }
-                    }
-                }
-            }
-        }
-        Ok(issues)
-    }
-}
-
-impl Assertion {
-    /// The issue this assertion raises where it fired, at `location`: coded
-    /// by its `id`, else by what it is.
-    fn issue(&self, location: String) -> ValidationIssue {
-        let code = match &self.id {
-            Some(id) => id.clone().into(),
-            None if self.is_assert => "assert".into(),
-            None => "report".into(),
+    /// A rule could not be judged over this document.
+    pub fn check(
+        &self,
+        text: &str,
+    ) -> Result<Result<Vec<ValidationIssue>, Refused>, ContractError> {
+        let document = match model::sent(text) {
+            Ok(document) => document,
+            Err(refused) => return Ok(Err(refused)),
         };
-        ValidationIssue {
-            code,
-            message: self.message.clone(),
-            path: Some(location),
+        let limits = EvaluationLimits::default().max_steps(model::steps(text, 10_000));
+        let report = Validation::new(&self.compiled)
+            .resources(Arc::clone(&self.beside))
+            .limits(limits)
+            .run(&document.root())
+            .map_err(unjudged)?;
+        // A rule whose context failed judged nothing: that is not a document
+        // that holds.
+        if let Some(warning) = report.warnings().first() {
+            return Err(unjudged(warning));
         }
+        let mut places = Places::default();
+        Ok(Ok(report
+            .findings()
+            .iter()
+            .map(|finding| issue(finding, &mut places))
+            .collect()))
     }
 }
 
-/// How an expression is compiled with the document's namespaces.
-type Compile<'a> = dyn Fn(&str) -> Result<Expression, ContractError> + 'a;
-
-impl Pattern {
-    fn read(node: Node<'_>, compile: &Compile<'_>) -> Result<Self, ContractError> {
-        let mut rules = Vec::new();
-        for child in node.elements() {
-            match child.local() {
-                "rule" => {
-                    if child.has_attribute("abstract") {
-                        return Err(refuse("abstract rules are not supported"));
-                    }
-                    rules.push(Rule::read(child, compile)?);
-                }
-                "title" | "p" => {}
-                other => return Err(refuse(format!("{other} inside a pattern is not supported"))),
-            }
-        }
-        Ok(Self { rules })
+/// The issue `finding` is where it fired, coded by its `id`, else by what it
+/// is.
+fn issue(finding: &Finding, places: &mut Places) -> ValidationIssue {
+    let code = match (finding.id(), finding.kind()) {
+        (Some(id), _) => id.to_string().into(),
+        (None, FindingKind::SuccessfulReport) => "report".into(),
+        (None, _) => "assert".into(),
+    };
+    ValidationIssue {
+        code,
+        message: finding
+            .message()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+        path: Some(places.of(finding.node())),
     }
 }
 
-impl Rule {
-    fn read(node: Node<'_>, compile: &Compile<'_>) -> Result<Self, ContractError> {
-        let selector = compile(&selector(attribute(node, "context")?))?;
-        let mut assertions = Vec::new();
-        for child in node.elements() {
-            let is_assert = match child.local() {
-                "assert" => true,
-                "report" => false,
-                "p" => continue,
-                other => return Err(refuse(format!("{other} inside a rule is not supported"))),
-            };
-            assertions.push(Assertion {
-                is_assert,
-                test: compile(attribute(child, "test")?)?,
-                id: child.attribute("id").map(str::to_string),
-                message: message(child),
-            });
-        }
-        Ok(Self {
-            selector,
-            assertions,
-        })
-    }
+fn refused(reason: impl std::fmt::Display) -> ContractError {
+    ContractError::new(format!("rules refused: {reason}"))
 }
 
-/// The text of `node`'s descendants as one, written once: every run of
-/// whitespace, within a text or across two, one space, and none at either
-/// end.
-fn message(node: Node<'_>) -> String {
-    let mut message = String::new();
-    let mut spaced = false;
-    let texts = node
-        .descendants()
-        .filter(|descendant| descendant.is_text())
-        .filter_map(Node::text);
-    for character in texts.flat_map(str::chars) {
-        if character.is_whitespace() {
-            spaced = !message.is_empty();
-        } else {
-            if spaced {
-                message.push(' ');
-                spaced = false;
-            }
-            message.push(character);
-        }
-    }
-    message
-}
-
-fn is_schematron(node: Node<'_>) -> bool {
-    matches!(node.namespace(), Some(ISO | OLD))
-}
-
-fn attribute<'d>(node: Node<'d>, name: &str) -> Result<&'d str, ContractError> {
-    node.attribute(name)
-        .ok_or_else(|| refuse(format!("{} without {name}", node.local())))
-}
-
-fn refuse(reason: impl std::fmt::Display) -> ContractError {
-    ContractError {
-        message: format!("rules refused: {reason}"),
-    }
-}
-
-fn evaluation(mut error: ContractError) -> ContractError {
-    error.message.insert_str(0, "rule evaluation failed: ");
-    error
+fn unjudged(failed: impl std::fmt::Display) -> ContractError {
+    ContractError::new(format!("rule evaluation failed: {failed}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_rule_outside_the_subset_is_refused_by_name() {
-        let text = r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron">
-  <let name="x" value="1"/>
-  <pattern><rule context="/"><assert test="true()">ok</assert></rule></pattern>
-</schema>"#;
-        let error = Rules::parse(text).expect_err("let should be refused");
-        assert!(error.message.contains("let"), "{}", error.message);
+    fn rules(body: &str) -> Result<Rules, ContractError> {
+        let text = format!("<schema xmlns='http://purl.oclc.org/dsdl/schematron'>{body}</schema>");
+        Rules::parse(&text, None)
+    }
+
+    fn fired(rules: &Rules, document: &str) -> Vec<(String, String)> {
+        rules
+            .check(document)
+            .expect("the rules should evaluate over the document")
+            .expect("the document should be well-formed")
+            .into_iter()
+            .map(|issue| (issue.message, issue.path.unwrap_or_default()))
+            .collect()
     }
 
     #[test]
-    fn an_xpath_that_does_not_compile_refuses_the_document() {
-        let text = r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron">
-  <pattern><rule context="/"><assert test="count(">bad</assert></rule></pattern>
-</schema>"#;
-        let error = Rules::parse(text).expect_err("a test that does not compile should refuse");
-        assert!(error.message.contains("XPath"), "{}", error.message);
+    fn what_was_refused_until_2026_12_29_is_read() {
+        let rules = rules(
+            "<let name='most' value='100'/>\
+             <pattern abstract='true' id='bounded'><rule context='$what'>\
+             <assert test='sum($part) &lt;= $most'>At most <value-of select='$most'/>, \
+             not <value-of select='sum($part)'/>.</assert></rule></pattern>\
+             <pattern is-a='bounded'><param name='what' value='order'/>\
+             <param name='part' value='line/@amount'/></pattern>",
+        )
+        .expect("the rules should bind");
+        assert_eq!(fired(&rules, "<order><line amount='70'/></order>"), []);
+        let over = "<order><line amount='70'/><line amount='50'/></order>";
+        assert_eq!(
+            fired(&rules, over),
+            [("At most 100, not 120.".to_string(), "/order".to_string())]
+        );
     }
 
     #[test]
-    fn a_prefix_no_ns_binds_refuses_the_document() {
-        let text = r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron">
-  <pattern><rule context="inv:Invoice"><assert test="true()">ok</assert></rule></pattern>
-</schema>"#;
-        let error = Rules::parse(text).expect_err("a prefix no ns binds should refuse");
-        assert!(error.message.contains("prefix inv"), "{}", error.message);
+    fn an_expression_that_does_not_compile_refuses_the_document() {
+        for (context, test) in [("/", "count("), ("inv:Invoice", "true()"), ("a", "$none")] {
+            let refused = rules(&format!(
+                "<pattern><rule context='{context}'><assert test='{test}'>no</assert></rule></pattern>"
+            ))
+            .expect_err("it should refuse");
+            assert!(
+                refused.message.starts_with("rules refused: "),
+                "{}",
+                refused.message
+            );
+        }
     }
 
     #[test]
     fn the_first_matching_rule_in_a_pattern_judges_a_node() {
-        let text = r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron">
-  <pattern>
-    <rule context="item[@kind='a']"><assert test="false()">first</assert></rule>
-    <rule context="item"><assert test="false()">second</assert></rule>
-  </pattern>
-</schema>"#;
-        let rules = Rules::parse(text).expect("the rules should parse");
-        let document = Document::parse("<r><item kind='a'/><item/></r>")
-            .expect("the document should be well-formed");
-        let issues = rules
-            .check(&document)
-            .expect("the rules should evaluate over the document");
-        let fired: Vec<(&str, &str)> = issues
-            .iter()
-            .map(|i| (i.message.as_str(), i.path.as_deref().unwrap_or("")))
-            .collect();
-        assert_eq!(fired, [("first", "/r/item[1]"), ("second", "/r/item[2]")]);
+        let rules = rules(
+            "<pattern><rule context=\"item[@kind='a']\"><assert test='false()'>first</assert></rule>\
+             <rule context='item'><assert test='false()'>second</assert></rule></pattern>",
+        )
+        .expect("the rules should bind");
+        let expected = [("first", "/r/item[1]"), ("second", "/r/item[2]")];
+        assert_eq!(
+            fired(&rules, "<r><item kind='a'/><item/></r>"),
+            expected.map(|(said, at)| (said.to_string(), at.to_string()))
+        );
     }
 
     #[test]
-    fn one_set_of_rules_checks_many_documents_and_nodes_alike() {
-        let text = r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron">
-  <pattern><rule context="item"><assert test="@id">an id</assert></rule></pattern>
-</schema>"#;
-        let rules = Rules::parse(text).expect("the rules should parse");
-        let items = "<item id='1'/>".repeat(200);
-        let document = Document::parse(&format!("<r>{items}</r>"))
-            .expect("the document should be well-formed");
-        for _ in 0..100 {
-            assert_eq!(
-                rules
-                    .check(&document)
-                    .expect("the rules should evaluate over the document"),
-                [] as [ValidationIssue; 0]
+    fn rules_read_their_own_folder_and_nothing_else() {
+        let folder = file::temporary::Folder::new("schematron-beside");
+        let own = folder.join("rules");
+        std::fs::create_dir_all(&own).expect("the folder should be made");
+        std::fs::write(own.join("codes.xml"), "<codes><c>SE</c></codes>").expect("written");
+        std::fs::write(folder.join("outside.xml"), "<codes><c>SE</c></codes>").expect("written");
+        let held = |codes: &str| {
+            let text = format!(
+                "<schema xmlns='http://purl.oclc.org/dsdl/schematron' queryBinding='xslt2'>\
+                 <pattern><rule context='country'>\
+                 <assert test=\". = document('{codes}')//c\">A code.</assert></rule></pattern></schema>"
             );
+            let rules = Rules::parse(&text, Some(&own.join("rules.sch")))?;
+            let fired = |document: &str| {
+                let issues = rules.check(document)?;
+                Ok::<_, ContractError>(issues.expect("the document should be well-formed").len())
+            };
+            Ok::<_, ContractError>((
+                fired("<country>SE</country>")?,
+                fired("<country>XX</country>")?,
+            ))
+        };
+        assert_eq!(held("codes.xml").expect("the codes lie beside"), (0, 1));
+        for elsewhere in [
+            "../outside.xml",
+            "http://example.org/codes.xml",
+            "file:///etc/hosts",
+        ] {
+            assert!(held(elsewhere).is_err(), "{elsewhere}");
         }
-        let missing = Document::parse("<r><item/><item id='2'/></r>")
-            .expect("the document should be well-formed");
-        let fired = rules
-            .check(&missing)
-            .expect("the rules should evaluate over the document");
-        assert_eq!(fired.len(), 1);
-        assert_eq!(fired[0].path.as_deref(), Some("/r/item[1]"));
+    }
+
+    #[test]
+    fn very_many_nodes_are_placed_by_counting_their_parent_s_children_once() {
+        let rules =
+            rules("<pattern><rule context='b'><assert test='false()'>b</assert></rule></pattern>")
+                .expect("the rules should bind");
+        let fired = fired(&rules, &format!("<a>{}<c/></a>", "<b/>".repeat(20_000)));
+        assert_eq!(fired.len(), 20_000);
+        assert_eq!(fired[19_999].1, "/a/b[20000]");
     }
 
     #[test]
     fn a_document_that_is_not_schematron_is_refused() {
-        assert!(Rules::parse("<schema/>").is_err());
-        assert!(Rules::parse("<broken").is_err());
+        for text in ["<schema/>", "<broken"] {
+            assert!(Rules::parse(text, None).is_err());
+        }
     }
 }

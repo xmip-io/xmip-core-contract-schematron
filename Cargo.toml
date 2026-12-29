@@ -19,19 +19,15 @@ contract = { workspace = true, optional = true }
 xcore = { workspace = true }
 stream = { workspace = true, optional = true }
 
-# The estate's one XML reader: the Schematron document is read with codec's
-# tree, and so is a document a bare contract holds to well-formedness.
-codec = { workspace = true, optional = true }
-# XPath 1.0. Schematron is XPath with a rule structure around it, and the
-# estate evaluates XPath in one place, the xpath path technology: a document
-# read once, each expression compiled where the rules are bound and built
-# once a thread, a fired node's location.
-xpath = { workspace = true, optional = true }
+# The estate's one XML reader: what it refuses the rules' engine never sees.
+codec = { workspace = true, optional = true, features = ["model"] }
+# ISO Schematron, from the fork the root's Cargo.toml names.
+xml_engine = { workspace = true, optional = true, features = ["schematron"] }
 
 [features]
 # The code and its declaration: the contract guide,
 # module/core/capability/contract/doc/adding-a-contract.md.
-default = ["declaration", "dep:contract", "dep:stream", "dep:codec", "dep:xpath"]
+default = ["declaration", "dep:contract", "dep:stream", "dep:codec", "dep:xml_engine"]
 # The declaration alone.
 declaration = []
 
