@@ -92,7 +92,7 @@ fn descriptor(id: String) -> ContractDescriptor {
     ContractDescriptor {
         id: ContractId(id),
         version: "1".to_string(),
-        representation: "application/xml".to_string(),
+        representation: codec::mime::XML.to_string(),
     }
 }
 
