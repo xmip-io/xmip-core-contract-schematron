@@ -103,10 +103,7 @@ impl Contract for Schematron {
     }
 
     fn identify(&self, stream: &Stream) -> Result<bool, ContractError> {
-        if stream.media_type().is_some_and(contract::media::is_xml) {
-            return Ok(true);
-        }
-        Ok(stream.load()?.trim_ascii_start().starts_with(b"<"))
+        contract::media::holds_xml(stream)
     }
 
     fn validate(&self, stream: &Stream) -> Result<ValidationResult, ContractError> {
