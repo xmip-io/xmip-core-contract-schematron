@@ -32,7 +32,7 @@ use contract::{
 #[cfg(feature = "default")]
 use rules::Rules;
 #[cfg(feature = "default")]
-use stream::Stream;
+use stream::XmipStream;
 #[cfg(feature = "default")]
 use xcore::settings::Settings;
 
@@ -102,11 +102,11 @@ impl Contract for Schematron {
         &self.descriptor
     }
 
-    fn identify(&self, stream: &Stream) -> Result<bool, ContractError> {
+    fn identify(&self, stream: &XmipStream) -> Result<bool, ContractError> {
         contract::media::holds_xml(stream)
     }
 
-    fn validate(&self, stream: &Stream) -> Result<ValidationResult, ContractError> {
+    fn validate(&self, stream: &XmipStream) -> Result<ValidationResult, ContractError> {
         let text = match contract::text(stream)? {
             Ok(text) => text,
             Err(error) => return Ok(malformed(format!("not UTF-8 text: {error}"))),
