@@ -25,9 +25,11 @@ fn a_document_of_two_hundred_nodes_is_checked_in_under_five_milliseconds() {
     let each = Vec::from_fn(100, |_| {
         let started = std::time::Instant::now();
         let issues = rules
-            .check(&document)
-            .expect("the rules should evaluate over the document")
-            .expect("the document should be well-formed");
+            .check(
+                &codec::xml::model::sent(&document).expect("the document should be well-formed"),
+                &document,
+            )
+            .expect("the rules should evaluate over the document");
         let took = started.elapsed();
         assert_eq!(issues, [] as [ValidationIssue; 0]);
         took

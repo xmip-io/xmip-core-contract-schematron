@@ -20,10 +20,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use codec::xml::model;
-use codec::xml::tree::Refused;
 use contract::{ContractError, ValidationIssue};
 use xml_engine::schematron::{Finding, FindingKind, Schema, Validation};
-use xml_engine::{EvaluationLimits, Resources};
+use xml_engine::{Document, EvaluationLimits, Resources};
 
 use crate::place::Places;
 
@@ -64,19 +63,15 @@ impl Rules {
         self.compiled.title()
     }
 
-    /// Every assertion that fires over the document `text`; the inner error
-    /// where the text is not a document.
+    /// Every assertion that fires over `document`, parsed of `text`.
     ///
     /// # Errors
     /// A rule could not be judged over this document.
     pub fn check(
         &self,
+        document: &Document,
         text: &str,
-    ) -> Result<Result<Vec<ValidationIssue>, Refused>, ContractError> {
-        let document = match model::sent(text) {
-            Ok(document) => document,
-            Err(refused) => return Ok(Err(refused)),
-        };
+    ) -> Result<Vec<ValidationIssue>, ContractError> {
         let limits = EvaluationLimits::default().max_steps(model::steps(text, 10_000));
         let report = Validation::new(&self.compiled)
             .resources(Arc::clone(&self.beside))
@@ -89,11 +84,11 @@ impl Rules {
             return Err(unjudged(warning));
         }
         let mut places = Places::default();
-        Ok(Ok(report
+        Ok(report
             .findings()
             .iter()
             .map(|finding| issue(finding, &mut places))
-            .collect()))
+            .collect())
     }
 }
 
@@ -133,11 +128,15 @@ mod tests {
         Rules::parse(&text, None)
     }
 
+    fn checked(rules: &Rules, document: &str) -> Result<Vec<ValidationIssue>, ContractError> {
+        let read =
+            model::sent(document).map_err(|refused| ContractError::new(refused.to_string()))?;
+        rules.check(&read, document)
+    }
+
     fn fired(rules: &Rules, document: &str) -> Vec<(String, String)> {
-        rules
-            .check(document)
+        checked(rules, document)
             .expect("the rules should evaluate over the document")
-            .expect("the document should be well-formed")
             .into_iter()
             .map(|issue| (issue.message, issue.path.unwrap_or_default()))
             .collect()
@@ -205,10 +204,7 @@ mod tests {
                  <assert test=\". = document('{codes}')//c\">A code.</assert></rule></pattern></schema>"
             );
             let rules = Rules::parse(&text, Some(&own.join("rules.sch")))?;
-            let fired = |document: &str| {
-                let issues = rules.check(document)?;
-                Ok::<_, ContractError>(issues.expect("the document should be well-formed").len())
-            };
+            let fired = |document: &str| Ok::<_, ContractError>(checked(&rules, document)?.len());
             Ok::<_, ContractError>((
                 fired("<country>SE</country>")?,
                 fired("<country>XX</country>")?,

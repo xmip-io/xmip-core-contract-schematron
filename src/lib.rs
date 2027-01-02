@@ -25,12 +25,16 @@ mod place;
 pub mod rules;
 
 #[cfg(feature = "default")]
+use codec::xml::model;
+#[cfg(feature = "default")]
 use contract::{
     Contract, ContractDescriptor, ContractError, ContractFactory, ContractId, ValidationIssue,
     ValidationResult,
 };
 #[cfg(feature = "default")]
 use rules::Rules;
+#[cfg(feature = "default")]
+use std::sync::Arc;
 #[cfg(feature = "default")]
 use stream::BaseStream;
 #[cfg(feature = "default")]
@@ -112,7 +116,10 @@ impl Contract for Schematron {
             Err(error) => return Ok(malformed(format!("not UTF-8 text: {error}"))),
         };
         let judged = match &self.rules {
-            Some(rules) => rules.check(text)?,
+            Some(rules) => match stream.form(|_| model::sent(text)) {
+                Ok(document) => Ok(rules.check(&document, text)?),
+                Err(refused) => Err(Arc::unwrap_or_clone(refused)),
+            },
             None => codec::xml::well_formed(text.as_bytes())
                 .map_err(contract::unread)?
                 .map(|()| Vec::new()),
@@ -195,6 +202,16 @@ mod tests {
             .validate(&stream("<a><b></a>"))
             .expect("a Stream in memory should be judged");
         assert_eq!(broken.issues[0].code, "malformed");
+    }
+
+    #[test]
+    fn what_was_parsed_to_judge_is_what_a_path_reads() {
+        let bound = Schematron::with_rules(INVOICE).expect("the invoice rules should bind");
+        let invoice = stream("<a/>");
+        let _kept = invoice.keep_forms();
+        let judged = bound.validate(&invoice);
+        assert!(judged.expect("a Stream in memory should be judged").valid);
+        assert!(invoice.take_form::<xml_engine::Document>().is_some());
     }
 
     #[test]
