@@ -14,13 +14,16 @@
 //!
 //! An issue's `code` is the assertion's `id` when it has one, else `assert` or
 //! `report`; its `message` is the assertion's own text, what it computes put
-//! in; its `path` is where the rule fired, `XPath`-style.
+//! in; its `path` is where the rule fired, `XPath`-style; its severity is what
+//! its author marked it with (`severity`).
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 
 use codec::xml::model;
 use contract::{ContractError, ValidationIssue};
+use xcore::Severity;
 use xml_engine::schematron::{Finding, FindingKind, Schema, Validation};
 use xml_engine::{Document, EvaluationLimits, Resources};
 
@@ -95,20 +98,46 @@ impl Rules {
 /// The issue `finding` is where it fired, coded by its `id`, else by what it
 /// is.
 fn issue(finding: &Finding, places: &mut Places) -> ValidationIssue {
-    let code = match (finding.id(), finding.kind()) {
+    let code: Cow<'static, str> = match (finding.id(), finding.kind()) {
         (Some(id), _) => id.to_string().into(),
         (None, FindingKind::SuccessfulReport) => "report".into(),
         (None, _) => "assert".into(),
     };
-    ValidationIssue {
-        code,
-        message: finding
-            .message()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" "),
-        path: Some(places.of(finding.node())),
-    }
+    let message = finding.message();
+    let message = message.split_whitespace().collect::<Vec<_>>().join(" ");
+    ValidationIssue::at(code, message, places.of(finding.node())).marked(severity(finding))
+}
+
+/// What the author marked `finding` as, in its `flag`, `role` or `severity`,
+/// where a schema tells errors from warnings, else in its rule's: an error
+/// where neither says a word known here.
+fn severity(finding: &Finding) -> Severity {
+    let rule = finding.rule();
+    let own = finding.role().into_iter().chain(finding.severity());
+    marked(own.chain(finding.flags().iter().map(String::as_str)))
+        .or_else(|| {
+            let flags = rule.flags().iter().map(String::as_str);
+            marked(rule.role().into_iter().chain(flags))
+        })
+        .unwrap_or(Severity::Error)
+}
+
+/// The most severe that one of `words` names, or none.
+fn marked<'a>(words: impl Iterator<Item = &'a str>) -> Option<Severity> {
+    const WORDS: [(Severity, &[&str]); 3] = [
+        (Severity::Error, &["fatal", "error"]),
+        (Severity::Warning, &["warning", "warn"]),
+        (Severity::Information, &["information", "info"]),
+    ];
+    let named = |word: &str| {
+        WORDS.iter().position(|(_, known)| {
+            known
+                .iter()
+                .any(|known| word.trim().eq_ignore_ascii_case(known))
+        })
+    };
+    let most = words.filter_map(named).min()?;
+    WORDS.get(most).map(|(severity, _)| *severity)
 }
 
 fn refused(reason: impl std::fmt::Display) -> ContractError {
@@ -159,6 +188,31 @@ mod tests {
             fired(&rules, over),
             [("At most 100, not 120.".to_string(), "/order".to_string())]
         );
+    }
+
+    #[test]
+    fn a_finding_is_as_severe_as_its_author_marked_it() {
+        for (rule, assertion, expected) in [
+            ("", "", Severity::Error),
+            ("", "flag='fatal'", Severity::Error),
+            ("", "flag='warning'", Severity::Warning),
+            ("", "role='WARN'", Severity::Warning),
+            ("", "severity='warning'", Severity::Warning),
+            ("", "role='information'", Severity::Information),
+            ("", "flag='BR-01 warning'", Severity::Warning),
+            ("", "flag='warning fatal'", Severity::Error),
+            ("", "flag='unheard-of'", Severity::Error),
+            ("role='warning'", "", Severity::Warning),
+            ("flag='warning'", "flag='fatal'", Severity::Error),
+        ] {
+            let rules = rules(&format!(
+                "<pattern><rule context='a' {rule}><assert test='false()' {assertion}>no</assert>\
+                 </rule></pattern>"
+            ))
+            .expect("the rules should bind");
+            let issues = checked(&rules, "<a/>").expect("the rules should evaluate");
+            assert_eq!(issues[0].severity, expected, "{rule} {assertion}");
+        }
     }
 
     #[test]

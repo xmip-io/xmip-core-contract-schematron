@@ -263,6 +263,24 @@ mod tests {
     }
 
     #[test]
+    fn a_warning_alone_lets_the_invoice_through_and_is_said() {
+        let rules = INVOICE.replace("id=\"BR-02\"", "id=\"BR-02\" flag=\"warning\"");
+        let bound = Schematron::with_rules(&rules).expect("the invoice rules should bind");
+        let judged = |line: &str| {
+            let text =
+                format!("<Invoice xmlns='urn:example:invoice'>{line}<Total>9</Total></Invoice>");
+            bound
+                .validate(&stream(&text))
+                .expect("a Stream in memory should be judged")
+        };
+        let warned = judged("<Line><Amount>1</Amount></Line>");
+        assert!(warned.valid, "issues: {:?}", warned.issues);
+        assert_eq!(warned.issues.len(), 1);
+        assert_eq!(warned.issues[0].code, "BR-02");
+        assert!(!judged("").valid, "an error beside the warning refuses it");
+    }
+
+    #[test]
     fn the_factory_loads_bare_and_bound() {
         let factory = SchematronFactory;
         assert_eq!(factory.technology(), "schematron");
